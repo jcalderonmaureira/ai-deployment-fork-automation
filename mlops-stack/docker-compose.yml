@@ -1,0 +1,124 @@
+# CAMBIO vs versión anterior:
+# - Imágenes referencian REGISTRY_IMAGE/IMAGE_TAG para push/pull desde ghcr.io
+# - test-runner usa DNS interno (mlflow, inference-api) en CI
+# - entrypoint.sh detecta IP del gateway en desarrollo local
+
+networks:
+  mlops-net:
+    driver: bridge
+
+volumes:
+  mlflow-data:
+
+services:
+
+  mlflow:
+    image: ${REGISTRY_IMAGE:-mlops}/mlflow:${IMAGE_TAG:-latest}
+    build: ./mlflow
+    container_name: mlflow-server
+    ports:
+      - "5001:5001"
+    volumes:
+      - mlflow-data:/mlflow
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:5001/"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+    networks:
+      - mlops-net
+
+  model-trainer:
+    image: ${REGISTRY_IMAGE:-mlops}/model-trainer:${IMAGE_TAG:-latest}
+    build: ./model-trainer
+    container_name: model-trainer
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5001
+      MLFLOW_ARTIFACT_ROOT: /mlflow/artifacts
+    volumes:
+      - mlflow-data:/mlflow
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    networks:
+      - mlops-net
+
+  inference-api:
+    image: ${REGISTRY_IMAGE:-mlops}/inference-api:${IMAGE_TAG:-latest}
+    build: ./inference-api
+    container_name: inference-api
+    ports:
+      - "8000:8000"
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5001
+      MODEL_NAME: iris-classifier
+      MODEL_STAGE: Production
+    volumes:
+      - mlflow-data:/mlflow
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    networks:
+      - mlops-net
+
+  drift-detector:
+    image: ${REGISTRY_IMAGE:-mlops}/drift-detector:${IMAGE_TAG:-latest}
+    build: ./drift-detector
+    container_name: drift-detector
+    environment:
+      MLFLOW_TRACKING_URI:       http://mlflow:5001
+      INFERENCE_API_URL:         http://inference-api:8000
+      MODEL_NAME:                iris-classifier
+      KS_P_VALUE_THRESHOLD:      "0.05"
+      CHI2_P_VALUE_THRESHOLD:    "0.05"
+      CONSECUTIVE_DRIFT_WINDOWS: "2"
+      WINDOW_SIZE:               "30"
+      CHECK_INTERVAL_S:          "30"
+    volumes:
+      - mlflow-data:/mlflow
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    networks:
+      - mlops-net
+
+  test-runner:
+    image: ${REGISTRY_IMAGE:-mlops}/test-runner:${IMAGE_TAG:-latest}
+    build: ./tests
+    container_name: test-runner
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5001
+      INFERENCE_API_URL:   http://inference-api:8000
+      MODEL_NAME:          iris-classifier
+      MODEL_STAGE:         Production
+      GATE_MIN_ACCURACY:   "0.90"
+      GATE_MIN_F1:         "0.90"
+      GATE_MAX_LATENCY_MS: "500"
+    volumes:
+      - mlflow-data:/mlflow
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    networks:
+      - mlops-net
+
+  nginx:
+    image: ${REGISTRY_IMAGE:-mlops}/nginx:${IMAGE_TAG:-latest}
+    build: ./nginx
+    container_name: nginx-proxy
+    ports:
+      - "80:80"
+    depends_on:
+      - mlflow
+      - inference-api
+    networks:
+      - mlops-net
